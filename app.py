@@ -1,10 +1,12 @@
 import gradio as gr
-import spaces
 import torch
+import spaces
 import os, re, time
 from huggingface_hub import InferenceClient, get_token, HfApi
 from transformers import pipeline, AutoTokenizer
 from prometheus_client import start_http_server, Counter, Summary, Gauge, Info
+from google import genai
+from google.genai import types
 
 # --- Prometheus metrics ---
 REQUEST_COUNTER = Counter('app_requests_total', 'Total number of requests')
@@ -27,6 +29,8 @@ LAST_SUCCESS = Gauge('app_last_success_timestamp_seconds', 'Unix time of last su
 
 LOCAL_MODEL = "Qwen/Qwen3-0.6B"
 REMOTE_MODEL = "Qwen/Qwen3.8-27B"
+GOOGLE_MODEL = "gemini-3.8-flash" #qwen wont work with this setup apparently
+
 # Pinned provider: the auto-selected one rejects the enable_thinking switch,
 # and with thinking on the model can burn the whole token budget before answering.
 # https://huggingface.co/docs/inference-providers/en/index
@@ -174,7 +178,6 @@ def _extract_local_response(outputs):
     return content
 
 
-
 @spaces.GPU
 def local_generate(
     messages,
@@ -211,7 +214,7 @@ def plan_schedule(
     max_tokens,
     temperature,
     top_p,
-    use_local_model,
+    use_client,
     hf_token,
 ):
     if not tasks_text or not tasks_text.strip():
@@ -241,44 +244,84 @@ def plan_schedule(
         try:  # INNER try: your existing remote -> local fallback logic
             print("[MODE] api")
             gr.Info("Generating")
-            if use_local_model:
+            if use_client=="Local Model":
                 raise Exception("Using local model")
-            token = resolve_hf_token(hf_token)
-            if not token:
-                yield (
-                    "⚠️ No Hugging Face token available. Paste your token in the sidebar, "
-                    "or use the local model."
+            if use_client == "Huggingface Remote Client":
+                token = resolve_hf_token(hf_token)
+                if not token:
+                    yield (
+                        "⚠️ No Hugging Face token available. Paste your token in the sidebar, "
+                        "or use the local model."
+                    )
+                    raise Exception("⚠️ No Hugging Face token available")
+                client = InferenceClient(
+                    token=token,
+                    model=f"{REMOTE_MODEL}:{REMOTE_PROVIDER}",
+                    timeout=30,
                 )
-                raise Exception("⚠️ No Hugging Face token available")
-            client = InferenceClient(
-                token=token,
-                model=f"{REMOTE_MODEL}:{REMOTE_PROVIDER}",
-                timeout=30,
-            )
 
-            for chunk in client.chat_completion(
-                messages,
-                max_tokens=max_tokens,
-                stream=True,
-                temperature=temperature,
-                top_p=top_p,
-                extra_body={"chat_template_kwargs": {"enable_thinking": False}},
-            ):
-                choices = chunk.choices
-                piece = ""
-                if len(choices) and choices[0].delta.content:
-                    piece = choices[0].delta.content
-                response += piece
-                print(response)
-                yield response
+                for chunk in client.chat_completion(
+                    messages,
+                    max_tokens=max_tokens,
+                    stream=True,
+                    temperature=temperature,
+                    top_p=top_p,
+                    extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+                ):
+                    choices = chunk.choices
+                    piece = ""
+                    if len(choices) and choices[0].delta.content:
+                        piece = choices[0].delta.content
+                    response += piece
+                    print(response)
+                    yield response
 
-            if not response.strip():
-                raise Exception("Remote model returned no text")
+                if not response.strip():
+                    raise Exception("Remote model returned no text")
+            elif use_client=="Google Gemini Remote Client":
+                #doing this so this part is resilient to changes
+                #messages
+                user_content = None
+                system_instruction = None
+                for m in messages:
+                    if m["role"] == "user":
+                        user_content = m["content"]
+                    elif m["role"] == "system":
+                        system_instruction = m["content"]
+
+                client = genai.Client(
+                    vertexai=True,
+                    project="ds553-2026-514716",
+                    location="global",
+                    http_options=types.HttpOptions(api_version="v1"),
+                )
+                for chunk in client.models.generate_content_stream(
+                    model=GOOGLE_MODEL,
+                    contents=user_content,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_instruction,
+                        temperature=temperature,
+                        top_p=top_p,
+                        thinking_config=types.ThinkingConfig(
+                            thinking_level=types.ThinkingLevel.LOW,
+                        ),
+                        max_output_tokens=max_tokens,
+                    ),
+                ):
+                    if chunk.text:
+                        response += chunk.text
+                    print(response)
+                    yield response
+
+                if not response.strip():
+                    raise Exception("Remote model returned no text")
+
+
 
         except Exception as e:
             # Remote failed (or local was chosen) -> fall back to local model
             print("[MODE] local")
-            if not use_local_model:
+            if use_client!="Local Model":
                 FALLBACKS.inc()
             gr.Warning("USING LOCAL: \n" + str(e))
             gr.Info("Generating")
@@ -305,6 +348,7 @@ def plan_schedule(
         # Always runs, success or failure
         IN_FLIGHT_REQUESTS.dec()
         REQUEST_DURATION.observe(time.perf_counter() - start_t)
+
 
 def build_demo():
     with gr.Blocks(css=fancy_css) as demo:
@@ -389,10 +433,7 @@ def build_demo():
                             step=0.05,
                             label="Top-p (nucleus sampling)",
                         )
-                        use_local_model_input = gr.Checkbox(
-                            label="Use Local Model",
-                            value=False,
-                        )
+                        use_client = gr.Dropdown(choices=["Huggingface Remote Client", "Google Gemini Remote Client", "Local Model"], value="Google Gemini Remote Client")
                     generate_button = gr.Button("Generate My Plan", variant="primary")
 
                 with gr.Column(scale=1):
@@ -415,7 +456,7 @@ def build_demo():
                 max_tokens_input,
                 temperature_input,
                 top_p_input,
-                use_local_model_input,
+                use_client,
                 hf_token_input,
             ],
             outputs=plan_output,
