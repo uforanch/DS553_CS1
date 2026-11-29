@@ -1,12 +1,13 @@
 import gradio as gr
 import torch
 import spaces
-import os, re, time
+import os, re, time, json
 from huggingface_hub import InferenceClient, get_token, HfApi
 from transformers import pipeline, AutoTokenizer
 from prometheus_client import start_http_server, Counter, Summary, Gauge, Info
 from google import genai
 from google.genai import types
+from google.oauth2 import service_account
 
 # --- Prometheus metrics ---
 REQUEST_COUNTER = Counter('app_requests_total', 'Total number of requests')
@@ -25,7 +26,14 @@ MODEL_INFO = Info('app_model', 'Model being served')
 MODEL_LOADED = Gauge('app_model_loaded', '1 if model is loaded')
 LAST_SUCCESS = Gauge('app_last_success_timestamp_seconds', 'Unix time of last success')
 
-
+#google creds
+sa_json = os.getenv("GOOGLE_SA_JSON")
+G_CREDS = None
+if sa_json:  # running on AWS: the key's JSON text is in the env var
+    G_CREDS = service_account.Credentials.from_service_account_info(
+        json.loads(sa_json),
+        scopes=["https://www.googleapis.com/auth/cloud-platform"],
+    )
 
 LOCAL_MODEL = "Qwen/Qwen3-0.6B"
 REMOTE_MODEL = "Qwen/Qwen3.8-27B"
@@ -294,6 +302,7 @@ def plan_schedule(
                     project="ds553-2026-514716",
                     location="global",
                     http_options=types.HttpOptions(api_version="v1"),
+                    credentials=G_CREDS,
                 )
                 for chunk in client.models.generate_content_stream(
                     model=GOOGLE_MODEL,
